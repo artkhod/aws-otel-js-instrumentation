@@ -740,6 +740,8 @@ describe('InstrumentationPatchTest', () => {
       let middlewareArgsHeader: any;
       const testXrayTraceHeader = 'test-xray-trace-header';
       const traceContextEnvironmentKey = '_X_AMZN_TRACE_ID';
+      const lambdaFunctionNameKey = 'AWS_LAMBDA_FUNCTION_NAME';
+      const originalAwsLambdaGlobal = (globalThis as any).awslambda;
 
       beforeEach(async () => {
         // Clear environment variables before each test
@@ -764,12 +766,31 @@ describe('InstrumentationPatchTest', () => {
         // eslint-disable-next-line @typescript-eslint/ban-ts-comment
         // @ts-ignore
         await send({}, null);
+
+        // The invocation's trace header is only read inside Lambda, as the AWS SDK does.
+        process.env[lambdaFunctionNameKey] = 'test-function';
       });
 
       afterEach(() => {
         sinon.restore();
         delete process.env[traceContextEnvironmentKey];
+        delete process.env[lambdaFunctionNameKey];
+        if (originalAwsLambdaGlobal === undefined) {
+          delete (globalThis as any).awslambda;
+        } else {
+          (globalThis as any).awslambda = originalAwsLambdaGlobal;
+        }
       });
+
+      // Stands in for the per-invocation store the Lambda runtime publishes, which is what
+      // the AWS SDK's InvokeStore.getInstanceAsync() hands back.
+      function stubInvokeStore(xrayTraceId: string | undefined): void {
+        (globalThis as any).awslambda = { InvokeStore: { getXRayTraceId: () => xrayTraceId } };
+      }
+
+      async function runInjectMiddleware(): Promise<void> {
+        await mockedMiddlewareStackInternal[0][0]((arg: any) => Promise.resolve(), null)(middlewareArgsHeader);
+      }
 
       function stubPropagatorInjecting(traceHeader: string): void {
         sinon
@@ -849,6 +870,125 @@ describe('InstrumentationPatchTest', () => {
         await mockedMiddlewareStackInternal[0][0]((arg: any) => Promise.resolve(), null)(middlewareArgsHeader);
 
         expect(middlewareArgsHeader.request.headers[AWSXRAY_TRACE_ID_HEADER_CAPITALIZED]).toEqual(testXrayTraceHeader);
+      });
+
+      // On Lambda Managed Instances one process serves several invocations at once, so
+      // _X_AMZN_TRACE_ID is shared between them; the invoke store is per invocation.
+      it('Prefers the Lambda invoke store over the environment variable', async () => {
+        process.env[traceContextEnvironmentKey] = 'Root=1-11111111-111111111111111111111111;Lineage=9:ffffffff:9';
+        stubInvokeStore('Root=1-22222222-222222222222222222222222;Sampled=1;Lineage=2:a87bd80c:1');
+        stubPropagatorInjecting(testXrayTraceHeader);
+
+        await runInjectMiddleware();
+
+        expect(middlewareArgsHeader.request.headers[AWSXRAY_TRACE_ID_HEADER_CAPITALIZED]).toEqual(
+          `${testXrayTraceHeader};Lineage=2:a87bd80c:1`
+        );
+      });
+
+      it('Falls back to the environment variable when the invoke store has no trace header', async () => {
+        process.env[traceContextEnvironmentKey] = 'Root=1-11111111-111111111111111111111111;Lineage=2:a87bd80c:1';
+        stubInvokeStore(undefined);
+        stubPropagatorInjecting(testXrayTraceHeader);
+
+        await runInjectMiddleware();
+
+        expect(middlewareArgsHeader.request.headers[AWSXRAY_TRACE_ID_HEADER_CAPITALIZED]).toEqual(
+          `${testXrayTraceHeader};Lineage=2:a87bd80c:1`
+        );
+      });
+
+      it('Falls back to the environment variable when the invoke store throws', async () => {
+        process.env[traceContextEnvironmentKey] = 'Root=1-11111111-111111111111111111111111;Lineage=2:a87bd80c:1';
+        (globalThis as any).awslambda = {
+          InvokeStore: {
+            getXRayTraceId: () => {
+              throw new Error('no context');
+            },
+          },
+        };
+        stubPropagatorInjecting(testXrayTraceHeader);
+
+        await runInjectMiddleware();
+
+        expect(middlewareArgsHeader.request.headers[AWSXRAY_TRACE_ID_HEADER_CAPITALIZED]).toEqual(
+          `${testXrayTraceHeader};Lineage=2:a87bd80c:1`
+        );
+      });
+
+      it('Does not read the invocation trace header outside Lambda', async () => {
+        delete process.env[lambdaFunctionNameKey];
+        process.env[traceContextEnvironmentKey] = 'Root=1-11111111-111111111111111111111111;Lineage=2:a87bd80c:1';
+        stubInvokeStore('Root=1-22222222-222222222222222222222222;Lineage=3:b87bd80c:1');
+        stubPropagatorInjecting(testXrayTraceHeader);
+
+        await runInjectMiddleware();
+
+        expect(middlewareArgsHeader.request.headers[AWSXRAY_TRACE_ID_HEADER_CAPITALIZED]).toEqual(testXrayTraceHeader);
+      });
+
+      it('Prefers a trace header already on the request over the invoke store', async () => {
+        stubInvokeStore('Root=1-22222222-222222222222222222222222;Lineage=9:ffffffff:9');
+        middlewareArgsHeader.request.headers[AWSXRAY_TRACE_ID_HEADER] =
+          'Root=1-33333333-333333333333333333333333;Lineage=2:a87bd80c:1';
+        stubPropagatorInjecting(testXrayTraceHeader);
+
+        await runInjectMiddleware();
+
+        expect(middlewareArgsHeader.request.headers).not.toHaveProperty(AWSXRAY_TRACE_ID_HEADER);
+        expect(middlewareArgsHeader.request.headers[AWSXRAY_TRACE_ID_HEADER_CAPITALIZED]).toEqual(
+          `${testXrayTraceHeader};Lineage=2:a87bd80c:1`
+        );
+      });
+
+      it('Does not duplicate carried fields when the middleware runs again on the same request', async () => {
+        const injectedHeader = 'Root=1-44444444-444444444444444444444444;Parent=5555555555555555;Sampled=1';
+        stubInvokeStore('Root=1-22222222-222222222222222222222222;Lineage=2:a87bd80c:1;Self=1-67891233-abcdef');
+        stubPropagatorInjecting(injectedHeader);
+
+        await runInjectMiddleware();
+        await runInjectMiddleware();
+
+        expect(middlewareArgsHeader.request.headers[AWSXRAY_TRACE_ID_HEADER_CAPITALIZED]).toEqual(
+          `${injectedHeader};Lineage=2:a87bd80c:1;Self=1-67891233-abcdef`
+        );
+      });
+
+      it('Leaves an existing trace header untouched when there is no valid span to inject', async () => {
+        const invalidContext: OtelContext = {
+          getValue: (key: symbol) => ({
+            spanContext: () => INVALID_SPAN_CONTEXT,
+          }),
+          setValue: (key: symbol, value: unknown) => invalidContext,
+          deleteValue: (key: symbol) => invalidContext,
+        };
+        sinon.stub(context, 'active').returns(invalidContext);
+        stubInvokeStore('Root=1-22222222-222222222222222222222222;Lineage=2:a87bd80c:1');
+        const existingHeader = 'Root=1-33333333-333333333333333333333333;Sampled=1;Lineage=2:a87bd80c:1';
+        middlewareArgsHeader.request.headers[AWSXRAY_TRACE_ID_HEADER_CAPITALIZED] = existingHeader;
+
+        await runInjectMiddleware();
+
+        expect(middlewareArgsHeader.request.headers).not.toHaveProperty(AWSXRAY_TRACE_ID_HEADER);
+        expect(middlewareArgsHeader.request.headers[AWSXRAY_TRACE_ID_HEADER_CAPITALIZED]).toEqual(existingHeader);
+      });
+
+      it('Does not add a trace header from the invocation when there is no valid span to inject', async () => {
+        const invalidContext: OtelContext = {
+          getValue: (key: symbol) => ({
+            spanContext: () => INVALID_SPAN_CONTEXT,
+          }),
+          setValue: (key: symbol, value: unknown) => invalidContext,
+          deleteValue: (key: symbol) => invalidContext,
+        };
+        sinon.stub(context, 'active').returns(invalidContext);
+        stubInvokeStore('Root=1-22222222-222222222222222222222222;Lineage=2:a87bd80c:1');
+
+        await runInjectMiddleware();
+
+        // Left for the AWS SDK's recursionDetectionMiddleware, which forwards the invocation's header as is.
+        expect(middlewareArgsHeader.request.headers).not.toHaveProperty(AWSXRAY_TRACE_ID_HEADER);
+        expect(middlewareArgsHeader.request.headers).not.toHaveProperty(AWSXRAY_TRACE_ID_HEADER_CAPITALIZED);
       });
 
       it('Does not set trace header when AWSXRayPropagator does not inject trace header', async () => {

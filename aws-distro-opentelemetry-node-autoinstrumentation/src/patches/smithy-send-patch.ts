@@ -58,7 +58,39 @@ function carriedTraceHeaderFields(header?: string): string[] {
  */
 function replacedTraceHeader(headers: Record<string, string>): string | undefined {
   const existing = Object.keys(headers ?? {}).find(name => name.toLowerCase() === XRAY_TRACE_ID_HEADER);
-  return (existing && headers[existing]) || process.env['_X_AMZN_TRACE_ID'];
+  if (existing !== undefined) {
+    return headers[existing];
+  }
+  return invocationTraceHeader();
+}
+
+const nonEmptyString = (value: unknown): value is string => typeof value === 'string' && value.length > 0;
+
+/**
+ * The tracing header of the Lambda invocation this request is made from, read the way the
+ * AWS SDK's `recursionDetectionMiddleware` reads it: the invoke store first, then the
+ * `_X_AMZN_TRACE_ID` environment variable, and only when `AWS_LAMBDA_FUNCTION_NAME` is set.
+ *
+ * The invoke store matters wherever one process serves several invocations at once, as on
+ * Lambda Managed Instances: there the environment variable is shared by every in-flight
+ * invocation and is not this request's, while the store is scoped to the invocation. The
+ * SDK reaches the store through `InvokeStore.getInstanceAsync()` of `@aws/lambda-invoke-store`,
+ * which hands back the instance the runtime publishes on `globalThis.awslambda.InvokeStore`.
+ * Reading that global directly gets the same instance without adding a dependency, and
+ * without creating and publishing an empty store when the runtime has not provided one.
+ */
+function invocationTraceHeader(): string | undefined {
+  if (!nonEmptyString(process.env['AWS_LAMBDA_FUNCTION_NAME'])) {
+    return undefined;
+  }
+  let fromInvokeStore: unknown;
+  try {
+    fromInvokeStore = (globalThis as any).awslambda?.InvokeStore?.getXRayTraceId?.();
+  } catch (e: unknown) {
+    diag.debug('Unable to read the X-Ray trace header from the Lambda invoke store', e);
+  }
+  const traceHeader = fromInvokeStore ?? process.env['_X_AMZN_TRACE_ID'];
+  return nonEmptyString(traceHeader) ? traceHeader : undefined;
 }
 
 const isLiteMode = (): boolean => (process.env.OTEL_AWS_LAMBDA_FAST_START || 'false').toLowerCase() === 'true';
