@@ -13,6 +13,9 @@ If your change does not need a CHANGELOG entry, add the "skip changelog" label t
 
 ## Unreleased
 
+- fix: keep platform fields such as `Lineage` on the `X-Amzn-Trace-Id` header injected into AWS SDK calls, reading the
+  invocation's header from the Lambda invoke store before `_X_AMZN_TRACE_ID` so concurrent invocations each keep their own
+  ([#528](https://github.com/aws-observability/aws-otel-js-instrumentation/pull/528))
 - fix: on Lambda, UDP span exports larger than the 65,507 byte datagram limit are split across datagrams instead of
   being dropped with `EMSGSIZE`; a single oversized span has its longest string attributes truncated and is marked
   with `aws.otel.udp.truncated`. Bursts of split datagrams beyond 64 KB are paced (about one datagram per ms) so the
