@@ -3,7 +3,9 @@
 
 import expect from 'expect';
 import {
+  getAwsDnsSuffix,
   getAwsRegionFromEnvironment,
+  isAgentCoreRuntimeEnvironment,
   isAgentObservabilityEnabled,
   isAgenticInstrumentationOptIn,
   parseOtelBaggageKeysEnvVar,
@@ -28,6 +30,20 @@ describe('Utils', function () {
     delete process.env.OTEL_EXPORTER_OTLP_LOGS_ENDPOINT;
     delete process.env.AWS_REGION;
     delete process.env.AWS_DEFAULT_REGION;
+  });
+
+  it('Test isAgentCoreRuntimeEnvironment', () => {
+    delete process.env.AWS_EXECUTION_ENV;
+    expect(isAgentCoreRuntimeEnvironment()).toBeFalsy();
+    process.env.AWS_EXECUTION_ENV = 'AWS_BedrockAgentCore_Runtime';
+    expect(isAgentCoreRuntimeEnvironment()).toBeTruthy();
+    process.env.AWS_EXECUTION_ENV = 'AWS_BedrockAgentCore_Runtime_Other';
+    expect(isAgentCoreRuntimeEnvironment()).toBeFalsy();
+    process.env.AWS_EXECUTION_ENV = 'AWS_BedrockAgentCore';
+    expect(isAgentCoreRuntimeEnvironment()).toBeFalsy();
+    process.env.AWS_EXECUTION_ENV = 'AWS_Lambda_nodejs20.x';
+    expect(isAgentCoreRuntimeEnvironment()).toBeFalsy();
+    delete process.env.AWS_EXECUTION_ENV;
   });
 
   it('Test isAgentObservabilityEnabled to be True', () => {
@@ -68,6 +84,21 @@ describe('Utils', function () {
     delete process.env.AWS_REGION;
     process.env.AWS_DEFAULT_REGION = 'eu-west-1';
     expect(getAwsRegionFromEnvironment()).toEqual('eu-west-1');
+  });
+
+  it('Test getAwsDnsSuffix returns the China suffix for cn- regions', () => {
+    expect(getAwsDnsSuffix('cn-north-1')).toEqual('amazonaws.com.cn');
+    expect(getAwsDnsSuffix('cn-northwest-1')).toEqual('amazonaws.com.cn');
+    expect(getAwsDnsSuffix('CN-NORTH-1')).toEqual('amazonaws.com.cn');
+  });
+
+  it('Test getAwsDnsSuffix returns the commercial suffix for other regions', () => {
+    expect(getAwsDnsSuffix('us-east-1')).toEqual('amazonaws.com');
+    expect(getAwsDnsSuffix('eu-west-1')).toEqual('amazonaws.com');
+    expect(getAwsDnsSuffix('us-gov-west-1')).toEqual('amazonaws.com');
+    // A region that merely contains "cn-" is not a China region.
+    expect(getAwsDnsSuffix('us-cn-1')).toEqual('amazonaws.com');
+    expect(getAwsDnsSuffix(undefined)).toEqual('amazonaws.com');
   });
 
   it('Test isAgenticInstrumentationOptIn to be True', () => {

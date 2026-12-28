@@ -58,6 +58,14 @@ export const isAgentObservabilityEnabled = () => {
   return agentObservabilityEnabled.toLowerCase() === 'true';
 };
 
+const AWS_EXECUTION_ENV = 'AWS_EXECUTION_ENV';
+const AGENTCORE_RUNTIME_EXECUTION_ENV = 'AWS_BedrockAgentCore_Runtime';
+
+// Is the process running in Amazon Bedrock AgentCore Runtime?
+export const isAgentCoreRuntimeEnvironment = (): boolean => {
+  return process.env[AWS_EXECUTION_ENV] === AGENTCORE_RUNTIME_EXECUTION_ENV;
+};
+
 export const isAgenticInstrumentationOptIn = (): boolean => {
   const v = process.env[AWS_AGENTIC_INSTRUMENTATION_OPT_IN];
   return v !== undefined && v.toLowerCase() === 'true';
@@ -81,6 +89,22 @@ export const getAwsRegionFromEnvironment = (): string | undefined => {
   );
 
   return undefined;
+};
+
+/**
+ * Get the DNS suffix for the partition that the given region belongs to.
+ *
+ * The AWS China partition (cn-north-1, cn-northwest-1) serves its endpoints under
+ * `amazonaws.com.cn`. The other partitions this distro targets use `amazonaws.com`.
+ *
+ * @param region - AWS region name, or undefined
+ * @returns the DNS suffix to use when building an endpoint for that region
+ */
+export const getAwsDnsSuffix = (region: string | undefined): string => {
+  if (region?.toLowerCase().startsWith('cn-')) {
+    return 'amazonaws.com.cn';
+  }
+  return 'amazonaws.com';
 };
 
 export const parseOtelBaggageKeysEnvVar = (): Set<string> => {

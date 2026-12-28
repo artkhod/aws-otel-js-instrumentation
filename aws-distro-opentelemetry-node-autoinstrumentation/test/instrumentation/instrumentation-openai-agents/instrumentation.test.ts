@@ -5,11 +5,14 @@
 
 import { instrumentation } from './load-instrumentation';
 import { OpenAIAgentsInstrumentation } from '../../../src/instrumentation/instrumentation-openai-agents/instrumentation';
-import { OpenTelemetryTracingProcessor } from '../../../src/instrumentation/instrumentation-openai-agents/tracing-processor';
+import {
+  MODEL_REQUEST_CONTEXT_KEY,
+  OpenTelemetryTracingProcessor,
+} from '../../../src/instrumentation/instrumentation-openai-agents/tracing-processor';
 import { getTestSpans, resetMemoryExporter } from '@opentelemetry/contrib-test-utils';
 import * as sinon from 'sinon';
 import { ReadableSpan } from '@opentelemetry/sdk-trace-base';
-import { SpanKind, SpanStatusCode, trace } from '@opentelemetry/api';
+import { SpanKind, SpanStatusCode, context, trace } from '@opentelemetry/api';
 import {
   ATTR_GEN_AI_AGENT_NAME,
   ATTR_GEN_AI_INPUT_MESSAGES,
@@ -63,7 +66,6 @@ import {
   FAKE_XAI_KEY,
   OPENAI_MODEL,
   OPENAI_RESPONSES_API_CHAT_RESPONSE,
-  OPENAI_RESPONSES_API_CHAT_RESPONSE_WITH_TOOLS,
   OPENAI_RESPONSES_API_TOOL_CALL_RESPONSE,
   OPENAI_RESPONSES_API_ERROR_RESPONSE,
   ProviderName,
@@ -73,7 +75,7 @@ import {
 } from '../test-fixtures';
 import { expect } from 'expect';
 import { validateOtelGenaiSchema } from '../otel-schema-validator';
-import { Agent, Runner, tool, OpenAIProvider } from '@openai/agents';
+import { Agent, Runner, tool, OpenAIProvider, hostedMcpTool, webSearchTool } from '@openai/agents';
 import { createAnthropic } from '@ai-sdk/anthropic';
 import { createAmazonBedrock } from '@ai-sdk/amazon-bedrock';
 import { createAzure } from '@ai-sdk/azure';
@@ -85,6 +87,9 @@ import { createOpenAI } from '@ai-sdk/openai';
 import { createXai } from '@ai-sdk/xai';
 import OpenAI from 'openai';
 import { z } from 'zod';
+import { spawnSync } from 'child_process';
+import * as assert from 'assert';
+import * as path from 'path';
 
 let aisdk: (model: any) => any;
 try {
@@ -154,6 +159,103 @@ describe('OpenAI Agents Instrumentation', function () {
   beforeEach(() => {
     resetMemoryExporter();
     setCaptureContent(true);
+  });
+
+  it('keeps a real OpenAI agent responsive when wrapping or unwrapping fails', function () {
+    this.timeout(60000);
+    const packageRoot = path.resolve(__dirname, '..', '..', '..');
+    const tsNodeRegister = require.resolve('ts-node/register/transpile-only');
+    const script = `
+const path = require('path');
+const mode = process.argv[1];
+const { OpenAIAgentsInstrumentation } = require(${JSON.stringify(
+      path.join(packageRoot, 'src', 'instrumentation', 'instrumentation-openai-agents', 'instrumentation.ts')
+    )});
+const agentsCore = require('@openai/agents-core');
+const createSpansPath = path.join(
+  path.dirname(require.resolve('@openai/agents-core')),
+  'tracing',
+  'createSpans.js'
+);
+const createSpans = require(createSpansPath);
+const { Agent, Runner, OpenAIProvider } = require('@openai/agents');
+const OpenAIImport = require('openai');
+const OpenAI = OpenAIImport.default || OpenAIImport;
+const { OPENAI_RESPONSES_API_CHAT_RESPONSE } = require(${JSON.stringify(
+      path.join(packageRoot, 'test', 'instrumentation', 'test-fixtures.ts')
+    )});
+
+(async () => {
+  const instrumentation = new OpenAIAgentsInstrumentation();
+  let forcedFailures = 0;
+  const fail = () => {
+    forcedFailures++;
+    throw new Error('forced ' + mode + ' failure');
+  };
+
+  if (mode === 'wrap') {
+    instrumentation._wrap = fail;
+    instrumentation._wrapSdkTraceProvider(agentsCore);
+    instrumentation._wrapCreateSpansWithOtelContext(createSpans);
+  } else {
+    instrumentation._wrapSdkTraceProvider(agentsCore);
+    instrumentation._wrapCreateSpansWithOtelContext(createSpans);
+    instrumentation._unwrap = fail;
+    instrumentation._unwrapCreateSpansWithOtelContext(createSpans);
+    instrumentation._unpatch();
+  }
+
+  if (forcedFailures === 0) throw new Error('the test did not force a wrapper failure');
+
+  const client = new OpenAI({
+    apiKey: 'test',
+    fetch: async () =>
+      new Response(JSON.stringify(OPENAI_RESPONSES_API_CHAT_RESPONSE), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }),
+  });
+  const provider = new OpenAIProvider({ openAIClient: client, useResponses: true });
+  const runner = new Runner({ modelProvider: provider, tracingDisabled: false });
+  const agent = new Agent({
+    name: 'ResilienceAgent',
+    instructions: 'Respond directly.',
+    model: 'gpt-4o-mini',
+  });
+  const result = await runner.run(agent, 'What is the capital of France?');
+  process.stdout.write('__RESULT__' + String(result.finalOutput));
+})().catch(error => {
+  process.stderr.write('APP_ERROR ' + ((error && error.stack) || String(error)) + '\\n');
+  process.exit(1);
+});
+`;
+
+    for (const mode of ['wrap', 'unwrap']) {
+      const result = spawnSync(process.execPath, ['--require', tsNodeRegister, '-e', script, mode], {
+        cwd: packageRoot,
+        timeout: 60000,
+        killSignal: 'SIGKILL',
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          TS_NODE_PROJECT: path.join(packageRoot, 'tsconfig.json'),
+          TS_NODE_TRANSPILE_ONLY: 'true',
+          OTEL_NODE_RESOURCE_DETECTORS: 'none',
+          OTEL_TRACES_EXPORTER: 'none',
+          OTEL_METRICS_EXPORTER: 'none',
+          OTEL_LOGS_EXPORTER: 'none',
+          OTEL_AWS_SERVICE_EVENTS_ENABLED: 'false',
+        },
+      });
+
+      assert.ifError(result.error);
+      assert.strictEqual(
+        result.status,
+        0,
+        `OpenAI Agents ${mode} failure exited ${result.status}\nstdout: ${result.stdout}\nstderr: ${result.stderr}`
+      );
+      expect(result.stdout).toContain('__RESULT__Paris is the capital of France.');
+    }
   });
 
   describe('agent spans', function () {
@@ -387,9 +489,8 @@ describe('OpenAI Agents Instrumentation', function () {
         },
       ]);
 
-      const toolDefinitions = JSON.parse(exportedAgentSpan!.attributes[ATTR_GEN_AI_TOOL_DEFINITIONS] as string);
-      await validateOtelGenaiSchema(toolDefinitions, 'gen-ai-tool-definitions');
-      expect(toolDefinitions).toEqual([{ type: 'tool', name: 'get_order' }]);
+      // No model request was recorded, so the agent's tool names alone don't produce tool definitions.
+      expect(exportedAgentSpan!.attributes[ATTR_GEN_AI_TOOL_DEFINITIONS]).toBeUndefined();
 
       expect(exportedAgentSpan!.attributes['open_ai.agent.handoffs']).toEqual(['ReturnsAgent']);
       expect(exportedAgentSpan!.attributes['open_ai.agent.tools']).toBeUndefined();
@@ -1063,36 +1164,211 @@ describe('OpenAI Agents Instrumentation', function () {
   });
 
   describe('tool definitions', function () {
-    it('captures tool definitions on chat spans', async () => {
-      const getWeather = tool({
+    const getWeatherTool = tool({
+      name: 'get_weather',
+      description: 'Get weather for a city',
+      parameters: z.object({ city: z.string() }),
+      execute: async ({ city }) => `Sunny in ${city}`,
+    });
+
+    // How get_weather should appear in gen_ai.tool.definitions.
+    const getWeatherDefinition = {
+      type: 'function',
+      name: 'get_weather',
+      description: 'Get weather for a city',
+      parameters: expect.objectContaining({ type: 'object', required: ['city'] }),
+    };
+
+    function spansNamed(prefix: string): ReadableSpan[] {
+      return getTestSpans().filter((span: ReadableSpan) => span.name.startsWith(prefix));
+    }
+
+    function toolDefinitionsOn(span: ReadableSpan): unknown {
+      const value = span.attributes[ATTR_GEN_AI_TOOL_DEFINITIONS];
+      return value === undefined ? undefined : JSON.parse(value as string);
+    }
+
+    it('records the agent tools on every LLM call when the model calls a tool', async () => {
+      const agent = new Agent({ name: 'WeatherAgent', model: OPENAI_MODEL, tools: [getWeatherTool] });
+
+      // The model asks for get_weather, the SDK runs it, then the model answers.
+      // Neither reply echoes the tools, so the definitions must come from the request.
+      await createRunner([OPENAI_RESPONSES_API_TOOL_CALL_RESPONSE, OPENAI_RESPONSES_API_CHAT_RESPONSE]).run(
+        agent,
+        'Weather in Tokyo?'
+      );
+
+      const chatSpans = spansNamed('chat');
+      expect(chatSpans).toHaveLength(2);
+      for (const chatSpan of chatSpans) {
+        expect(toolDefinitionsOn(chatSpan)).toEqual([getWeatherDefinition]);
+      }
+      expect(toolDefinitionsOn(spansNamed('invoke_agent')[0])).toEqual([getWeatherDefinition]);
+      expect(toolDefinitionsOn(spansNamed('execute_tool')[0])).toBeUndefined();
+      await validateOtelGenaiSchema(toolDefinitionsOn(chatSpans[0]), 'gen-ai-tool-definitions');
+    });
+
+    it('records the agent tools on Chat Completions LLM calls', async () => {
+      const agent = new Agent({ name: 'WeatherAgent', model: OPENAI_MODEL, tools: [getWeatherTool] });
+      const chatCompletion = getProviderCases().find(pc => pc.name === ProviderName.OPENAI)!.chatResponse;
+
+      await createRunner([chatCompletion], 200, false).run(agent, 'Weather in Tokyo?');
+
+      expect(toolDefinitionsOn(spansNamed('chat')[0])).toEqual([getWeatherDefinition]);
+    });
+
+    it('records the agent tools on AI SDK LLM calls', async () => {
+      const anthropic = getProviderCases().find(pc => pc.name === ProviderName.ANTHROPIC)!;
+      const agent = new Agent({
+        name: 'WeatherAgent',
+        model: aisdk(createAiSdkLanguageModel(anthropic)),
+        tools: [getWeatherTool],
+      });
+
+      await new Runner({ tracingDisabled: false }).run(agent, 'Weather in Tokyo?');
+
+      expect(toolDefinitionsOn(spansNamed('chat')[0])).toEqual([getWeatherDefinition]);
+      expect(toolDefinitionsOn(spansNamed('invoke_agent')[0])).toEqual([getWeatherDefinition]);
+    });
+
+    it('records the agent tools on streamed LLM calls', async () => {
+      const agent = new Agent({ name: 'WeatherAgent', model: OPENAI_MODEL, tools: [getWeatherTool] });
+      const completed = { type: 'response.completed', response: OPENAI_RESPONSES_API_CHAT_RESPONSE };
+      const body = `event: ${completed.type}\ndata: ${JSON.stringify(completed)}\n\n`;
+      const client = new OpenAI({
+        apiKey: FAKE_OPENAI_KEY,
+        fetch: async () => new Response(body, { headers: { 'content-type': 'text/event-stream' } }),
+      });
+      const runner = new Runner({
+        modelProvider: new OpenAIProvider({ openAIClient: client }),
+        tracingDisabled: false,
+      });
+
+      const result = await runner.run(agent, 'Weather in Tokyo?', { stream: true });
+      await result.completed;
+
+      expect(toolDefinitionsOn(spansNamed('chat')[0])).toEqual([getWeatherDefinition]);
+      expect(toolDefinitionsOn(spansNamed('invoke_agent')[0])).toEqual([getWeatherDefinition]);
+    });
+
+    it('records hosted tools, MCP servers by label, and handoffs', async () => {
+      const agent = new Agent({
+        name: 'TriageAgent',
+        model: OPENAI_MODEL,
+        tools: [
+          webSearchTool(),
+          hostedMcpTool({ serverLabel: 'docs', serverUrl: 'https://docs.example.com/mcp' }),
+          hostedMcpTool({ serverLabel: 'billing', serverUrl: 'https://billing.example.com/mcp' }),
+        ],
+        handoffs: [new Agent({ name: 'RefundAgent' })],
+      });
+
+      await createRunner([OPENAI_RESPONSES_API_CHAT_RESPONSE]).run(agent, 'I want a refund');
+
+      expect(toolDefinitionsOn(spansNamed('chat')[0])).toEqual([
+        { type: expect.stringMatching(/^web_search/), name: 'web_search' },
+        { type: 'mcp', name: 'docs' },
+        { type: 'mcp', name: 'billing' },
+        {
+          type: 'function',
+          name: 'transfer_to_RefundAgent',
+          description: expect.any(String),
+          parameters: expect.any(Object),
+        },
+      ]);
+    });
+
+    it('records prompt-defined tools echoed by the Responses API', async () => {
+      // With a stored prompt the SDK sends no tools, so they only appear on the response.
+      const agent = new Agent({ name: 'PromptAgent', model: OPENAI_MODEL, prompt: { promptId: 'pmpt_123' } });
+      const parameters = { type: 'object', properties: { city: { type: 'string' } }, required: ['city'] };
+      const response = {
+        ...OPENAI_RESPONSES_API_CHAT_RESPONSE,
+        tools: [{ type: 'function', name: 'get_weather', description: 'Get weather for a city', parameters }],
+      };
+
+      await createRunner([response]).run(agent, 'Weather in Tokyo?');
+
+      expect(toolDefinitionsOn(spansNamed('chat')[0])).toEqual([getWeatherDefinition]);
+    });
+
+    it('records only tool type and name when content capture is off', async () => {
+      setCaptureContent(false);
+      const agent = new Agent({ name: 'WeatherAgent', model: OPENAI_MODEL, tools: [getWeatherTool] });
+
+      await createRunner([OPENAI_RESPONSES_API_CHAT_RESPONSE]).run(agent, 'Weather in Tokyo?');
+
+      const nameOnly = [{ type: 'function', name: 'get_weather' }];
+      expect(toolDefinitionsOn(spansNamed('chat')[0])).toEqual(nameOnly);
+      expect(toolDefinitionsOn(spansNamed('invoke_agent')[0])).toEqual(nameOnly);
+    });
+
+    it('omits agent tool definitions when a later turn offers a different list', async () => {
+      // Running get_weather removes get_time from the agent, so the second turn offers only get_weather.
+      // The SDK re-reads agent.tools every turn; tool-level isEnabled is missing from older SDK versions.
+      const weatherTool = tool({
         name: 'get_weather',
         description: 'Get weather for a city',
         parameters: z.object({ city: z.string() }),
-        execute: async ({ city }) => `Sunny in ${city}`,
+        execute: async ({ city }) => {
+          agent.tools = agent.tools.filter(t => t.name !== 'get_time');
+          return `Sunny in ${city}`;
+        },
       });
-
-      const agent = new Agent({
-        name: 'ToolDefAgent',
-        instructions: 'Use tools.',
-        model: OPENAI_MODEL,
-        tools: [getWeather],
+      const timeTool = tool({
+        name: 'get_time',
+        description: 'Get the time in a city',
+        parameters: z.object({ city: z.string() }),
+        execute: async () => 'noon',
       });
+      const agent = new Agent({ name: 'WeatherAgent', model: OPENAI_MODEL, tools: [weatherTool, timeTool] });
 
-      const runner = createRunner([OPENAI_RESPONSES_API_CHAT_RESPONSE_WITH_TOOLS]);
-      await runner.run(agent, 'Weather in Tokyo?');
+      await createRunner([OPENAI_RESPONSES_API_TOOL_CALL_RESPONSE, OPENAI_RESPONSES_API_CHAT_RESPONSE]).run(
+        agent,
+        'Weather in Tokyo?'
+      );
 
-      const spans = getTestSpans();
-      const chatSpan = spans.find((s: ReadableSpan) => s.attributes[ATTR_GEN_AI_OPERATION_NAME] === 'chat');
-      expect(chatSpan).toBeDefined();
+      const chatSpans = spansNamed('chat');
+      expect(chatSpans).toHaveLength(2);
+      expect((toolDefinitionsOn(chatSpans[0]) as any[]).map(d => d.name)).toEqual(['get_weather', 'get_time']);
+      expect(toolDefinitionsOn(chatSpans[1])).toEqual([getWeatherDefinition]);
+      expect(toolDefinitionsOn(spansNamed('invoke_agent')[0])).toBeUndefined();
+    });
 
-      const toolDefs = chatSpan!.attributes[ATTR_GEN_AI_TOOL_DEFINITIONS] as string | undefined;
-      expect(toolDefs).toBeDefined();
-      const parsed = JSON.parse(toolDefs!);
-      expect(Array.isArray(parsed)).toBe(true);
-      const def = parsed.find((t: any) => t.name === 'get_weather');
-      expect(def).toBeDefined();
-      expect(def.type).toBe('function');
-      expect(def.description).toBe('Get weather for a city');
+    it('ends the span without tool definitions when they cannot be serialized', async () => {
+      const processor = new OpenTelemetryTracingProcessor(trace.getTracer('openai-agents-tooldefs-test'), true);
+      const request = {
+        tools: [{ type: 'function', name: 'big', description: 'd', parameters: { maximum: BigInt(1) } }],
+      };
+      const agentSpan = { spanId: 'agent', parentId: null, spanData: { type: 'agent', name: 'A' }, error: null };
+      const chatSpan = {
+        spanId: 'chat',
+        parentId: 'agent',
+        spanData: { type: 'response', _response: OPENAI_RESPONSES_API_CHAT_RESPONSE },
+        error: null,
+      };
+
+      await processor.onSpanStart(agentSpan as any);
+      await context.with(context.active().setValue(MODEL_REQUEST_CONTEXT_KEY, request), () =>
+        processor.onSpanStart(chatSpan as any)
+      );
+      await processor.onSpanEnd(chatSpan as any);
+      await processor.onSpanEnd(agentSpan as any);
+
+      expect(getTestSpans()).toHaveLength(2);
+      for (const span of getTestSpans()) {
+        expect(span.attributes[ATTR_GEN_AI_TOOL_DEFINITIONS]).toBeUndefined();
+      }
+      expect((processor as any)._spanMap.size).toBe(0);
+    });
+
+    it('does not record tool definitions for an agent without tools', async () => {
+      const agent = new Agent({ name: 'NoToolsAgent', model: OPENAI_MODEL });
+
+      await createRunner([OPENAI_RESPONSES_API_CHAT_RESPONSE]).run(agent, 'Hi');
+
+      expect(toolDefinitionsOn(spansNamed('chat')[0])).toBeUndefined();
+      expect(toolDefinitionsOn(spansNamed('invoke_agent')[0])).toBeUndefined();
     });
   });
 
@@ -1178,6 +1454,22 @@ describe('OpenAI Agents Instrumentation', function () {
       const errorSpans = spans.filter((s: ReadableSpan) => s.status.code === SpanStatusCode.ERROR);
       expect(errorSpans.length).toBeGreaterThanOrEqual(1);
     });
+  });
+
+  it('wraps model methods once and restores them on unwrap', () => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const agentsOpenAI = require('@openai/agents-openai');
+    const { prototype } = agentsOpenAI.OpenAIChatCompletionsModel;
+    // The instrumentation already wrapped this method on load, so re-wrapping must be a no-op.
+    const wrapped = prototype.getResponse;
+    const instr = instrumentation as any;
+
+    instr._wrapModelsWithRequestContext(agentsOpenAI, ['OpenAIChatCompletionsModel']);
+    expect(prototype.getResponse).toBe(wrapped);
+    instr._unwrapModelsWithRequestContext(agentsOpenAI, ['OpenAIChatCompletionsModel']);
+    expect(prototype.getResponse.__wrapped).toBeUndefined();
+    instr._wrapModelsWithRequestContext(agentsOpenAI, ['OpenAIChatCompletionsModel']);
+    expect(prototype.getResponse.__wrapped).toBe(true);
   });
 
   describe('enable override', () => {

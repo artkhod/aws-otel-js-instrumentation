@@ -8,12 +8,21 @@ import { ReadableSpan } from '@opentelemetry/sdk-trace-base';
 import {
   MESSAGINGOPERATIONVALUES_PROCESS,
   MESSAGINGOPERATIONVALUES_RECEIVE,
+  SEMATTRS_DB_OPERATION,
+  SEMATTRS_DB_STATEMENT,
+  SEMATTRS_DB_SYSTEM,
   SEMATTRS_HTTP_METHOD,
   SEMATTRS_HTTP_TARGET,
   SEMATTRS_MESSAGING_OPERATION,
   SEMATTRS_RPC_SYSTEM,
 } from '@opentelemetry/semantic-conventions';
-import { ATTR_HTTP_REQUEST_METHOD, ATTR_URL_PATH } from '@opentelemetry/semantic-conventions';
+import {
+  ATTR_DB_OPERATION_NAME,
+  ATTR_DB_QUERY_TEXT,
+  ATTR_DB_SYSTEM_NAME,
+  ATTR_HTTP_REQUEST_METHOD,
+  ATTR_URL_PATH,
+} from '@opentelemetry/semantic-conventions';
 import { expect } from 'expect';
 import { AWS_ATTRIBUTE_KEYS } from '../src/aws-attribute-keys';
 import { AwsSpanProcessingUtil } from '../src/aws-span-processing-util';
@@ -353,6 +362,55 @@ describe('AwsSpanProcessingUtilTest', () => {
     expect(AwsSpanProcessingUtil.shouldGenerateDependencyMetricAttributes(spanDataMock)).toBeTruthy();
   });
 
+  it('testIsConsumerProcessSpanTrueWithNewSemconvMessagingOperationType', () => {
+    attributesMock['messaging.operation.type'] = MESSAGINGOPERATIONVALUES_PROCESS;
+    (spanDataMock as any).kind = SpanKind.CONSUMER;
+    expect(AwsSpanProcessingUtil.isConsumerProcessSpan(spanDataMock)).toBeTruthy();
+
+    // Dup mode: old messaging.operation takes priority over messaging.operation.type
+    attributesMock[SEMATTRS_MESSAGING_OPERATION] = MESSAGINGOPERATIONVALUES_RECEIVE;
+    expect(AwsSpanProcessingUtil.isConsumerProcessSpan(spanDataMock)).toBeFalsy();
+  });
+
+  // check that AWS SDK SQS ReceiveMessage consumer spans honor new semconv messaging.operation.type
+  it('testAwsSdkSqsConsumerSpanWithNewSemconvMessagingOperationType', () => {
+    const instrumentationScope: InstrumentationScope = {
+      name: '@opentelemetry/instrumentation-aws-sdk',
+    };
+    (spanDataMock as any).instrumentationScope = instrumentationScope;
+    (spanDataMock as any).kind = SpanKind.CONSUMER;
+    (spanDataMock as any).name = 'Sqs.ReceiveMessage';
+
+    attributesMock['messaging.operation.type'] = MESSAGINGOPERATIONVALUES_PROCESS;
+    expect(AwsSpanProcessingUtil.shouldGenerateServiceMetricAttributes(spanDataMock)).toBeFalsy();
+    expect(AwsSpanProcessingUtil.shouldGenerateDependencyMetricAttributes(spanDataMock)).toBeFalsy();
+
+    attributesMock['messaging.operation.type'] = MESSAGINGOPERATIONVALUES_RECEIVE;
+    expect(AwsSpanProcessingUtil.shouldGenerateServiceMetricAttributes(spanDataMock)).toBeTruthy();
+    expect(AwsSpanProcessingUtil.shouldGenerateDependencyMetricAttributes(spanDataMock)).toBeTruthy();
+
+    // Dup mode: old messaging.operation takes priority over messaging.operation.type
+    attributesMock[SEMATTRS_MESSAGING_OPERATION] = MESSAGINGOPERATIONVALUES_PROCESS;
+    expect(AwsSpanProcessingUtil.shouldGenerateServiceMetricAttributes(spanDataMock)).toBeFalsy();
+    expect(AwsSpanProcessingUtil.shouldGenerateDependencyMetricAttributes(spanDataMock)).toBeFalsy();
+  });
+
+  it('testIsDBSpan', () => {
+    expect(AwsSpanProcessingUtil.isDBSpan(spanDataMock)).toBeFalsy();
+    for (const key of [
+      SEMATTRS_DB_SYSTEM,
+      SEMATTRS_DB_OPERATION,
+      SEMATTRS_DB_STATEMENT,
+      ATTR_DB_SYSTEM_NAME,
+      ATTR_DB_OPERATION_NAME,
+      ATTR_DB_QUERY_TEXT,
+    ]) {
+      attributesMock[key] = 'value';
+      expect(AwsSpanProcessingUtil.isDBSpan(spanDataMock)).toBeTruthy();
+      delete attributesMock[key];
+    }
+  });
+
   it('testSqlDialectKeywordsOrder', () => {
     const keywords: string[] = AwsSpanProcessingUtil.getDialectKeywords();
     let prevKeywordLength: number = Number.MAX_VALUE;
@@ -429,6 +487,17 @@ describe('AwsSpanProcessingUtilTest', () => {
       attributesMock[ATTR_HTTP_REQUEST_METHOD] = 'GET';
       const result = AwsSpanProcessingUtil.applyOperationPathSpanName(spanDataMock);
       expect(result.name).toEqual('GET /api/contests/{id}/leaderboard');
+    });
+
+    it('is idempotent', () => {
+      process.env[AwsSpanProcessingUtil.OTEL_AWS_HTTP_OPERATION_PATHS_CONFIG] = '/api/v1/orders,/api/v1';
+      (spanDataMock as any).name = 'POST /api/v1/*';
+      attributesMock[ATTR_URL_PATH] = '/api/v1/orders';
+      attributesMock[ATTR_HTTP_REQUEST_METHOD] = 'POST';
+      const once = AwsSpanProcessingUtil.applyOperationPathSpanName(spanDataMock);
+      expect(once.name).toEqual('POST /api/v1/orders');
+      const twice = AwsSpanProcessingUtil.applyOperationPathSpanName(once);
+      expect(twice.name).toEqual('POST /api/v1/orders');
     });
 
     it('falls back to http.target when url.path is absent', () => {
