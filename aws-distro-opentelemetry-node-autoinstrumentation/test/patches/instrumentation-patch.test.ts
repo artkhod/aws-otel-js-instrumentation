@@ -1174,6 +1174,95 @@ describe('InstrumentationPatchTest', () => {
       );
     });
 
+    // Runs a real Lambda client end to end (nock answers the request), so these fail if the
+    // AWS SDK's recursionDetectionMiddleware ever runs before the ADOT middleware, overwrites
+    // the header after it, or the injected header stops reaching the wire.
+    describe('sends the Lambda invocation Lineage on the outgoing trace header', () => {
+      const dummyFunctionName = 'dummy-function-name';
+      const lambdaTraceHeader = 'Root=1-11111111-111111111111111111111111;Parent=2222222222222222;Sampled=0';
+      const originalFunctionName = process.env.AWS_LAMBDA_FUNCTION_NAME;
+      const originalTraceId = process.env._X_AMZN_TRACE_ID;
+      const originalAwsLambdaGlobal = (globalThis as any).awslambda;
+
+      const restore = (name: string, value: string | undefined) => {
+        if (value === undefined) {
+          delete process.env[name];
+        } else {
+          process.env[name] = value;
+        }
+      };
+
+      beforeEach(() => {
+        lambda = new Lambda({
+          region: region,
+          credentials: {
+            accessKeyId: 'abcde',
+            secretAccessKey: 'abcde',
+          },
+        });
+        process.env.AWS_LAMBDA_FUNCTION_NAME = 'test-function';
+      });
+
+      afterEach(() => {
+        restore('AWS_LAMBDA_FUNCTION_NAME', originalFunctionName);
+        restore('_X_AMZN_TRACE_ID', originalTraceId);
+        if (originalAwsLambdaGlobal === undefined) {
+          delete (globalThis as any).awslambda;
+        } else {
+          (globalThis as any).awslambda = originalAwsLambdaGlobal;
+        }
+        nock.cleanAll();
+      });
+
+      async function invokeAndCaptureTraceHeader(): Promise<{ header: unknown; expected: string }> {
+        let reqHeaders: any = {};
+        nock(`https://lambda.${region}.amazonaws.com`)
+          .post(`/2015-03-31/functions/${dummyFunctionName}/invocations`)
+          .reply(200, function (uri: any, requestBody: any) {
+            reqHeaders = this.req.headers;
+            return 'null';
+          });
+
+        await lambda.invoke({ FunctionName: dummyFunctionName }).catch((err: any) => {});
+
+        const invokeSpans: ReadableSpan[] = getTestSpans().filter(
+          (s: ReadableSpan) => s.name === `${dummyFunctionName} Invoke`
+        );
+        const { traceId, spanId } = invokeSpans[invokeSpans.length - 1].spanContext();
+        return {
+          header: reqHeaders['x-amzn-trace-id'],
+          expected: `Root=1-${traceId.substring(0, 8)}-${traceId.substring(8, 32)};Parent=${spanId};Sampled=1`,
+        };
+      }
+
+      it('carries Lineage from _X_AMZN_TRACE_ID', async () => {
+        process.env._X_AMZN_TRACE_ID = `${lambdaTraceHeader};Lineage=2:a87bd80c:1`;
+
+        const { header, expected } = await invokeAndCaptureTraceHeader();
+
+        expect(header).toEqual(`${expected};Lineage=2:a87bd80c:1`);
+      });
+
+      it('prefers the Lambda invoke store over _X_AMZN_TRACE_ID', async () => {
+        process.env._X_AMZN_TRACE_ID = `${lambdaTraceHeader};Lineage=9:ffffffff:9`;
+        (globalThis as any).awslambda = {
+          InvokeStore: { getXRayTraceId: () => `${lambdaTraceHeader};Lineage=2:a87bd80c:1` },
+        };
+
+        const { header, expected } = await invokeAndCaptureTraceHeader();
+
+        expect(header).toEqual(`${expected};Lineage=2:a87bd80c:1`);
+      });
+
+      it('sends the span context without adding Lineage when the invocation has none', async () => {
+        process.env._X_AMZN_TRACE_ID = lambdaTraceHeader;
+
+        const { header, expected } = await invokeAndCaptureTraceHeader();
+
+        expect(header).toEqual(expected);
+      });
+    });
+
     it('Tests patched AwsLambdaInstrumentation method with error', done => {
       const awsLambdaInstrumentation = extractAwsLambdaInstrumentation(PATCHED_INSTRUMENTATIONS);
       // Create a mock Span object since Span is no longer exported as a value in OTel 2.x

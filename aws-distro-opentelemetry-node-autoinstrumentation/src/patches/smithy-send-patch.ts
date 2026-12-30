@@ -131,6 +131,9 @@ export function applySmithySendPatch(awsInstrumentation: any): void {
           }
 
           // Middleware 1: Inject X-Ray trace context into outgoing HTTP headers
+          // TODO: Once ADOT upgrades to a release of @opentelemetry/instrumentation-aws-sdk that
+          // includes https://github.com/open-telemetry/opentelemetry-js-contrib/pull/3687, verify the
+          // upstream injection carries Lineage and remove this middleware.
           this.middlewareStack?.add(
             (next: any) => async (middlewareArgs: any) => {
               // Read before injecting: inject replaces the header rather than merging
