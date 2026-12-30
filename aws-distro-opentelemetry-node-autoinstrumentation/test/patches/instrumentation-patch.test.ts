@@ -39,7 +39,9 @@ import { Context } from 'aws-lambda';
 import { Lambda } from '@aws-sdk/client-lambda';
 import * as nock from 'nock';
 import { ReadableSpan } from '@opentelemetry/sdk-trace-base';
-import { getTestSpans } from '@opentelemetry/contrib-test-utils';
+import { execFileSync } from 'child_process';
+import type { IncomingHttpHeaders } from 'http';
+import { getInstrumentation, getTestSpans } from '@opentelemetry/contrib-test-utils';
 import * as opentelemetry from '@opentelemetry/sdk-node';
 import { LoggerProvider } from '@opentelemetry/api-logs';
 import { STS } from '@aws-sdk/client-sts';
@@ -1177,9 +1179,16 @@ describe('InstrumentationPatchTest', () => {
     // Runs a real Lambda client end to end (nock answers the request), so these fail if the
     // AWS SDK's recursionDetectionMiddleware ever runs before the ADOT middleware, overwrites
     // the header after it, or the injected header stops reaching the wire.
+    // TODO: Once ADOT upgrades to a release of @opentelemetry/instrumentation-aws-sdk that
+    // includes https://github.com/open-telemetry/opentelemetry-js-contrib/pull/3687, verify the
+    // upstream injection carries Lineage and remove this test suite along with the ADOT middleware.
     describe('sends the Lambda invocation Lineage on the outgoing trace header', () => {
       const dummyFunctionName = 'dummy-function-name';
       const lambdaTraceHeader = 'Root=1-11111111-111111111111111111111111;Parent=2222222222222222;Sampled=0';
+      const lineage = 'Lineage=2:a87bd80c:1';
+      const lambdaTrace = `${lambdaTraceHeader};${lineage}`;
+      const baggage = propagation.createBaggage({ key: { value: 'value' } });
+      let endpointHeaders: Record<string, string[]>;
       const originalFunctionName = process.env.AWS_LAMBDA_FUNCTION_NAME;
       const originalTraceId = process.env._X_AMZN_TRACE_ID;
       const originalAwsLambdaGlobal = (globalThis as any).awslambda;
@@ -1193,17 +1202,22 @@ describe('InstrumentationPatchTest', () => {
       };
 
       beforeEach(() => {
+        endpointHeaders = {};
         lambda = new Lambda({
-          region: region,
-          credentials: {
-            accessKeyId: 'abcde',
-            secretAccessKey: 'abcde',
-          },
+          region,
+          credentials: { accessKeyId: 'test', secretAccessKey: 'test' },
+          endpointProvider: () => ({
+            url: new URL(`https://lambda.${region}.amazonaws.com`),
+            headers: endpointHeaders,
+          }),
         });
         process.env.AWS_LAMBDA_FUNCTION_NAME = 'test-function';
+        process.env._X_AMZN_TRACE_ID = lambdaTrace;
+        delete (globalThis as any).awslambda;
       });
 
       afterEach(() => {
+        lambda.destroy();
         restore('AWS_LAMBDA_FUNCTION_NAME', originalFunctionName);
         restore('_X_AMZN_TRACE_ID', originalTraceId);
         if (originalAwsLambdaGlobal === undefined) {
@@ -1214,25 +1228,112 @@ describe('InstrumentationPatchTest', () => {
         nock.cleanAll();
       });
 
-      async function invokeAndCaptureTraceHeader(): Promise<{ header: unknown; expected: string }> {
-        let reqHeaders: any = {};
-        nock(`https://lambda.${region}.amazonaws.com`)
+      async function invokeAndCaptureTraceHeader({
+        withSpan = true,
+        requestCount = 1,
+      }: { withSpan?: boolean; requestCount?: number } = {}) {
+        const requests: IncomingHttpHeaders[] = [];
+        const scope = nock(`https://lambda.${region}.amazonaws.com`)
           .post(`/2015-03-31/functions/${dummyFunctionName}/invocations`)
-          .reply(200, function (uri: any, requestBody: any) {
-            reqHeaders = this.req.headers;
-            return 'null';
+          .times(requestCount)
+          .reply(200, function () {
+            requests.push(this.req.headers);
+            return '{}';
           });
 
-        await lambda.invoke({ FunctionName: dummyFunctionName }).catch((err: any) => {});
+        const instrumentation = getInstrumentation()!;
+        const handler = withSpan ? trace.getTracer('test').startSpan('handler') : undefined;
+        if (!withSpan) instrumentation.setTracerProvider(new api.ProxyTracerProvider());
+        try {
+          const active = handler ? trace.setSpan(context.active(), handler) : context.active();
+          await context.with(active, () => lambda.invoke({ FunctionName: dummyFunctionName }));
+          scope.done();
+          const spans = getTestSpans();
+          expect(spans).toHaveLength(withSpan ? 1 : 0);
+          const headers = requests[0];
+          const header = headers['x-amzn-trace-id'];
+          if (!handler) return { headers, header, requests };
+          const [sdkSpan] = spans;
+          const { traceId, spanId, traceFlags } = sdkSpan.spanContext();
+          expect(sdkSpan.kind).toBe(api.SpanKind.CLIENT);
+          expect(sdkSpan.parentSpanContext?.spanId).toBe(handler.spanContext().spanId);
+          expect(traceId).toBe(handler.spanContext().traceId);
+          const expected = `Root=1-${traceId.slice(0, 8)}-${traceId.slice(8)};Parent=${spanId};Sampled=${
+            traceFlags & api.TraceFlags.SAMPLED
+          }`;
+          const expectedTraceparent = `00-${traceId}-${spanId}-${traceFlags.toString(16).padStart(2, '0')}`;
+          return { headers, header, requests, expected, expectedTraceparent };
+        } finally {
+          handler?.end();
+          if (!withSpan) instrumentation.setTracerProvider(trace.getTracerProvider());
+        }
+      }
 
-        const invokeSpans: ReadableSpan[] = getTestSpans().filter(
-          (s: ReadableSpan) => s.name === `${dummyFunctionName} Invoke`
+      function captureSdkRequest(mode: 'upstream' | 'adot', operation: 'Invoke' | 'ListBuckets') {
+        // Install the selected instrumentation before loading the client. The parent process already loaded ADOT.
+        const script = `
+          const assert = require('node:assert/strict');
+          const { SpanKind, trace } = require('@opentelemetry/api');
+          const { AwsInstrumentation } = require('@opentelemetry/instrumentation-aws-sdk');
+          const { AWSXRayPropagator } = require('@opentelemetry/propagator-aws-xray');
+          const { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } = require('@opentelemetry/sdk-trace-node');
+          const nock = require('nock');
+          const [mode, operation, patchModule] = process.argv.slice(1);
+          const exporter = new InMemorySpanExporter();
+          const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] });
+          provider.register({ propagator: new AWSXRayPropagator() });
+          const instrumentation = new AwsInstrumentation({ suppressInternalInstrumentation: true });
+          if (mode === 'adot') require(patchModule).applyInstrumentationPatches([instrumentation]);
+
+          const isS3 = operation === 'ListBuckets';
+          const service = isS3 ? 's3' : 'lambda';
+          const endpoint = 'https://' + service + '.us-east-1.amazonaws.com';
+          const config = { region: 'us-east-1', endpoint, credentials: { accessKeyId: 'test', secretAccessKey: 'test' } };
+          const client = isS3 ? new (require('@aws-sdk/client-s3').S3)(config) : new (require('@aws-sdk/client-lambda').Lambda)(config);
+          nock.disableNetConnect();
+          const scope = nock(endpoint);
+          const request = isS3 ? scope.get('/').query(true) : scope.post('/2015-03-31/functions/test/invocations');
+          let header;
+          request.reply(200, function () {
+            header = this.req.headers['x-amzn-trace-id'];
+            return isS3 ? '<ListAllMyBucketsResult><Buckets/></ListAllMyBucketsResult>' : '{}';
+          });
+
+          trace.getTracer('test').startActiveSpan('handler', { kind: SpanKind.SERVER }, async handler => {
+            try {
+              if (isS3) await client.listBuckets({});
+              else await client.invoke({ FunctionName: 'test' });
+              scope.done();
+              const spans = exporter.getFinishedSpans();
+              assert.equal(spans.length, 1);
+              const [sdkSpan] = spans;
+              const { traceId, spanId, traceFlags } = sdkSpan.spanContext();
+              assert.equal(sdkSpan.kind, SpanKind.CLIENT);
+              assert.equal(sdkSpan.attributes['rpc.method'], operation);
+              assert.equal(sdkSpan.parentSpanContext.spanId, handler.spanContext().spanId);
+              assert.equal(traceId, handler.spanContext().traceId);
+              process.stdout.write(JSON.stringify({ header, traceId, spanId, traceFlags }));
+            } finally {
+              handler.end();
+              client.destroy();
+              await provider.shutdown();
+            }
+          }).catch(error => { console.error(error); process.exitCode = 1; });
+        `;
+        const result = execFileSync(
+          process.execPath,
+          [
+            '-r',
+            require.resolve('ts-node/register/transpile-only'),
+            '-e',
+            script,
+            mode,
+            operation,
+            require.resolve('../../src/patches/instrumentation-patch'),
+          ],
+          { encoding: 'utf8' }
         );
-        const { traceId, spanId } = invokeSpans[invokeSpans.length - 1].spanContext();
-        return {
-          header: reqHeaders['x-amzn-trace-id'],
-          expected: `Root=1-${traceId.substring(0, 8)}-${traceId.substring(8, 32)};Parent=${spanId};Sampled=1`,
-        };
+        return JSON.parse(result) as { header: string; traceId: string; spanId: string; traceFlags: number };
       }
 
       it('carries Lineage from _X_AMZN_TRACE_ID', async () => {
@@ -1260,6 +1361,129 @@ describe('InstrumentationPatchTest', () => {
         const { header, expected } = await invokeAndCaptureTraceHeader();
 
         expect(header).toEqual(expected);
+      });
+
+      for (const operation of ['Invoke', 'ListBuckets'] as const) {
+        it(`should forward the Lambda header unchanged on ${operation} with upstream instrumentation`, () => {
+          const { header } = captureSdkRequest('upstream', operation);
+          expect(header).toBe(lambdaTrace);
+        });
+
+        it(`should send the ${operation} client span and preserve Lambda Lineage with ADOT`, () => {
+          const { header, traceId, spanId, traceFlags } = captureSdkRequest('adot', operation);
+          const root = `1-${traceId.slice(0, 8)}-${traceId.slice(8)}`;
+          expect(header).toBe(
+            `Root=${root};Parent=${spanId};Sampled=${traceFlags & api.TraceFlags.SAMPLED};${lineage}`
+          );
+        });
+      }
+
+      it('should preserve Self, Lineage, and unknown fields in order', async () => {
+        const extraFields = `Self=1-67891233-0123456789abcdef01234567;${lineage};CalledFrom=app`;
+        process.env._X_AMZN_TRACE_ID = `${lambdaTraceHeader};${extraFields}`;
+        const { headers, expected } = await invokeAndCaptureTraceHeader();
+        expect(headers['x-amzn-trace-id']).toBe(`${expected};${extraFields}`);
+      });
+
+      it('should prefer the request Lineage over the invoke store and environment', async () => {
+        endpointHeaders['x-amzn-trace-id'] = [`${lambdaTraceHeader};Lineage=3:aaaaaaaa:2`];
+        (globalThis as any).awslambda = {
+          InvokeStore: { getXRayTraceId: () => `${lambdaTraceHeader};Lineage=4:bbbbbbbb:3` },
+        };
+        const { headers, expected } = await invokeAndCaptureTraceHeader();
+        expect(headers['x-amzn-trace-id']).toBe(`${expected};Lineage=3:aaaaaaaa:2`);
+      });
+
+      it('should use the environment when the invoke store has no trace header', async () => {
+        (globalThis as any).awslambda = { InvokeStore: { getXRayTraceId: () => undefined } };
+        const { headers, expected } = await invokeAndCaptureTraceHeader();
+        expect(headers['x-amzn-trace-id']).toBe(`${expected};${lineage}`);
+      });
+
+      it('should use the environment when reading the invoke store throws', async () => {
+        (globalThis as any).awslambda = {
+          InvokeStore: {
+            getXRayTraceId: () => {
+              throw new Error('no invocation');
+            },
+          },
+        };
+        const { headers, expected } = await invokeAndCaptureTraceHeader();
+        expect(headers['x-amzn-trace-id']).toBe(`${expected};${lineage}`);
+      });
+
+      it('should ignore both Lambda trace sources outside Lambda', async () => {
+        delete process.env.AWS_LAMBDA_FUNCTION_NAME;
+        (globalThis as any).awslambda = {
+          InvokeStore: { getXRayTraceId: () => `${lambdaTraceHeader};Lineage=4:bbbbbbbb:3` },
+        };
+        const { headers, expected } = await invokeAndCaptureTraceHeader();
+        expect(headers['x-amzn-trace-id']).toBe(expected);
+      });
+
+      it('should replace stale traceparent and baggage with the SDK span and active baggage', async () => {
+        endpointHeaders.traceparent = ['00-11111111111111111111111111111111-2222222222222222-00'];
+        endpointHeaders.baggage = ['stale=value'];
+        const { headers, expected, expectedTraceparent } = await context.with(
+          propagation.setBaggage(ROOT_CONTEXT, baggage),
+          () => invokeAndCaptureTraceHeader()
+        );
+        expect(headers.traceparent).toBe(expectedTraceparent);
+        expect(headers.baggage).toBe('key=value');
+        expect(headers['x-amzn-trace-id']).toBe(`${expected};${lineage}`);
+      });
+
+      it('should carry Lineage once when the same request goes through injection twice', async () => {
+        lambda.middlewareStack.add(
+          next => async args => {
+            await next(args);
+            return next(args);
+          },
+          { step: 'build', priority: 'high', name: 'repeatBuild' }
+        );
+
+        const { requests, expected } = await invokeAndCaptureTraceHeader({ requestCount: 2 });
+        const withLineage = `${expected};${lineage}`;
+        expect(requests.map(headers => headers['x-amzn-trace-id'])).toEqual([withLineage, withLineage]);
+      });
+
+      it('should forward the original Lambda trace header when there is no active span', async () => {
+        const { headers } = await invokeAndCaptureTraceHeader({ withSpan: false });
+        expect(headers['x-amzn-trace-id']).toBe(lambdaTrace);
+        expect(headers.traceparent).toBeUndefined();
+      });
+
+      it('should preserve an existing request header when there is no active span', async () => {
+        const requestTrace = `${lambdaTraceHeader};Lineage=3:aaaaaaaa:2`;
+        endpointHeaders['X-Amzn-Trace-Id'] = [requestTrace];
+        const { headers } = await invokeAndCaptureTraceHeader({ withSpan: false });
+        expect(headers['x-amzn-trace-id']).toBe(requestTrace);
+        expect(headers.traceparent).toBeUndefined();
+      });
+
+      it('should send active baggage even when there is no active span', async () => {
+        const { headers } = await context.with(propagation.setBaggage(ROOT_CONTEXT, baggage), () =>
+          invokeAndCaptureTraceHeader({ withSpan: false })
+        );
+        expect(headers['x-amzn-trace-id']).toBe(lambdaTrace);
+        expect(headers.baggage).toBe('key=value');
+        expect(headers.traceparent).toBeUndefined();
+      });
+
+      it('should omit baggage when only the X-Ray propagator is configured', async () => {
+        propagation.disable();
+        propagation.setGlobalPropagator(new AWSXRayPropagator());
+        try {
+          const { headers } = await context.with(propagation.setBaggage(ROOT_CONTEXT, baggage), () =>
+            invokeAndCaptureTraceHeader({ withSpan: false })
+          );
+          expect(headers['x-amzn-trace-id']).toBe(lambdaTrace);
+          expect(headers.baggage).toBeUndefined();
+          expect(headers.traceparent).toBeUndefined();
+        } finally {
+          propagation.disable();
+          propagation.setGlobalPropagator(getPropagator());
+        }
       });
     });
 

@@ -136,14 +136,22 @@ export function applySmithySendPatch(awsInstrumentation: any): void {
           // upstream injection carries Lineage and remove this middleware.
           this.middlewareStack?.add(
             (next: any) => async (middlewareArgs: any) => {
+              const headers = middlewareArgs.request.headers;
               // Read before injecting: inject replaces the header rather than merging
               // into it, so anything already there is gone by the time it returns.
-              const carried = carriedTraceHeaderFields(replacedTraceHeader(middlewareArgs.request.headers));
-              propagation.inject(otelContext.active(), middlewareArgs.request.headers, defaultTextMapSetter);
-              const xrayId = middlewareArgs.request.headers[XRAY_TRACE_ID_HEADER];
+              const carried = carriedTraceHeaderFields(replacedTraceHeader(headers));
+              // Clear the lowercase header so only a header the propagator writes is merged. Without
+              // a valid span the propagator writes nothing, and the existing header is kept unchanged,
+              // under the capitalized name that recursionDetectionMiddleware checks for.
+              const existing = headers[XRAY_TRACE_ID_HEADER];
+              delete headers[XRAY_TRACE_ID_HEADER];
+              propagation.inject(otelContext.active(), headers, defaultTextMapSetter);
+              const xrayId = headers[XRAY_TRACE_ID_HEADER];
               if (xrayId) {
-                middlewareArgs.request.headers[XRAY_TRACE_ID_HEADER_CAPITALIZED] = [xrayId, ...carried].join(';');
-                delete middlewareArgs.request.headers[XRAY_TRACE_ID_HEADER];
+                headers[XRAY_TRACE_ID_HEADER_CAPITALIZED] = [xrayId, ...carried].join(';');
+                delete headers[XRAY_TRACE_ID_HEADER];
+              } else if (existing !== undefined) {
+                headers[XRAY_TRACE_ID_HEADER_CAPITALIZED] = existing;
               }
               return await next(middlewareArgs);
             },
